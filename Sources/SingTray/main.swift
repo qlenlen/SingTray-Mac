@@ -384,8 +384,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshUI() {
         let running = store.isRunning
         statusMenuItem.title = running ? "状态：运行中" : "状态：已停止"
-        startMenuItem.isEnabled = !running
-        stopMenuItem.isEnabled = running
+        startMenuItem.isHidden = running
+        stopMenuItem.isHidden = !running
         let symbolName = running ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash"
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SingTray")
         image?.isTemplate = true
