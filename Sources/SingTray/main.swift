@@ -340,9 +340,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let statusImage = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "SingTray")
-        statusImage?.isTemplate = true
-        statusItem.button?.image = statusImage
+        statusItem.button?.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "SingTray")
+        statusItem.button?.image?.isTemplate = true
 
         let menu = NSMenu()
         statusMenuItem.isEnabled = false
@@ -389,7 +388,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenuItem.title = running ? "状态：运行中" : "状态：已停止"
         startMenuItem.isEnabled = !running
         stopMenuItem.isEnabled = running
-        statusItem.button?.contentTintColor = nil
+        if running {
+            statusItem.button?.image = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right", accessibilityDescription: "SingTray - 运行中")
+            statusItem.button?.contentTintColor = .systemGreen
+        } else {
+            statusItem.button?.image = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right", accessibilityDescription: "SingTray - 已停止")
+            statusItem.button?.contentTintColor = .secondaryLabelColor
+        }
         settingsWindowController?.refresh()
     }
 
