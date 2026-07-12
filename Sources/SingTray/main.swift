@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ServiceManagement
 import UniformTypeIdentifiers
 
 private func shellQuote(_ value: String) -> String {
@@ -109,8 +110,12 @@ private final class SingBoxStore {
         guard hasConfig else { throw AppError.missingConfig }
         guard hasKernel else { throw AppError.missingKernel }
         guard !isRunning else { throw AppError.alreadyRunning }
-        let command = "cd \(shellQuote(appSupportURL.path)); trap '' HUP; \(shellQuote(kernelURL.path)) run -c \(shellQuote(configURL.path)) >> \(shellQuote(logURL.path)) 2>&1 < /dev/null & pid=$!; echo $pid > \(shellQuote(pidURL.path)); sleep 0.3; kill -0 $pid"
-        try runPrivilegedShell(command)
+        if isAutoStartTunEnabled {
+            try startViaLaunchd()
+        } else {
+            let command = "cd \(shellQuote(appSupportURL.path)); trap '' HUP; \(shellQuote(kernelURL.path)) run -c \(shellQuote(configURL.path)) >> \(shellQuote(logURL.path)) 2>&1 < /dev/null & pid=$!; echo $pid > \(shellQuote(pidURL.path)); sleep 0.3; kill -0 $pid"
+            try runPrivilegedShell(command)
+        }
     }
 
     func stop() throws {
@@ -118,6 +123,11 @@ private final class SingBoxStore {
             process.terminate()
             process.waitUntilExit()
             self.process = nil
+        }
+
+        // 优先通过 LaunchDaemon 停止（无需密码）
+        if isAutoStartTunEnabled {
+            try? stopViaLaunchd()
         }
 
         // 通过 PID 文件终止进程（以 root 权限）
@@ -155,6 +165,73 @@ private final class SingBoxStore {
             let message = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             throw AppError.privilegedCommandFailed(message?.isEmpty == false ? message! : "管理员命令执行失败。")
         }
+    }
+
+    // MARK: - LaunchDaemon
+
+    private static let launchDaemonLabel = "com.singtray.sing-box"
+    private static let launchDaemonPath = "/Library/LaunchDaemons/\(launchDaemonLabel).plist"
+
+    var isAutoStartTunEnabled: Bool {
+        FileManager.default.fileExists(atPath: Self.launchDaemonPath)
+    }
+
+    private func launchDaemonPlist() -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(Self.launchDaemonLabel)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(kernelURL.path)</string>
+                <string>run</string>
+                <string>-c</string>
+                <string>\(configURL.path)</string>
+            </array>
+            <key>WorkingDirectory</key>
+            <string>\(appSupportURL.path)</string>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <false/>
+            <key>StandardOutPath</key>
+            <string>\(logURL.path)</string>
+            <key>StandardErrorPath</key>
+            <string>\(logURL.path)</string>
+        </dict>
+        </plist>
+        """
+    }
+
+    func installLaunchDaemon() throws {
+        guard hasConfig else { throw AppError.missingConfig }
+        guard hasKernel else { throw AppError.missingKernel }
+
+        let plist = launchDaemonPlist()
+        let escapedPlist = plist.replacingOccurrences(of: "'", with: "'\\''")
+        let command = "echo '\(escapedPlist)' > \(shellQuote(Self.launchDaemonPath)) && launchctl load \(shellQuote(Self.launchDaemonPath))"
+        try runPrivilegedShell(command)
+    }
+
+    func uninstallLaunchDaemon() {
+        let command = "launchctl unload \(shellQuote(Self.launchDaemonPath)) 2>/dev/null; rm -f \(shellQuote(Self.launchDaemonPath))"
+        try? runPrivilegedShell(command)
+    }
+
+    private func startViaLaunchd() throws {
+        // launchctl start 对 LaunchDaemon 需要 root 权限，通过 osascript 提权
+        try runPrivilegedShell("launchctl start \(shellQuote(Self.launchDaemonLabel))")
+    }
+
+    private func stopViaLaunchd() throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = ["stop", Self.launchDaemonLabel]
+        try proc.run()
+        proc.waitUntilExit()
     }
 }
 
@@ -326,6 +403,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusMenuItem = NSMenuItem(title: "状态：已停止", action: nil, keyEquivalent: "")
     private let startMenuItem = NSMenuItem(title: "启动 TUN 模式", action: #selector(startTunMode), keyEquivalent: "s")
     private let stopMenuItem = NSMenuItem(title: "停止", action: #selector(stop), keyEquivalent: "x")
+    private let autoStartTunMenuItem = NSMenuItem(title: "开机自动启动 TUN", action: #selector(toggleAutoStartTun), keyEquivalent: "t")
+    private let loginItemMenuItem = NSMenuItem(title: "登录时打开 SingTray", action: #selector(toggleLoginItem), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -374,6 +453,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(webUIItem)
         menu.addItem(.separator())
 
+        autoStartTunMenuItem.target = self
+        menu.addItem(autoStartTunMenuItem)
+
+        loginItemMenuItem.target = self
+        menu.addItem(loginItemMenuItem)
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -390,6 +476,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SingTray")
         image?.isTemplate = true
         statusItem.button?.image = image
+        autoStartTunMenuItem.state = store.isAutoStartTunEnabled ? .on : .off
+        loginItemMenuItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         settingsWindowController?.refresh()
     }
 
@@ -466,6 +554,34 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openWebUI() {
         guard let url = URL(string: "http://127.0.0.1:9090") else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    @objc private func toggleAutoStartTun() {
+        if store.isAutoStartTunEnabled {
+            store.uninstallLaunchDaemon()
+            showInfo("已关闭开机自动启动 TUN。")
+        } else {
+            do {
+                try store.installLaunchDaemon()
+                showInfo("已开启开机自动启动 TUN。\n下次开机将自动以 root 权限启动 sing-box。")
+            } catch {
+                showError(error)
+            }
+        }
+        refreshUI()
+    }
+
+    @objc private func toggleLoginItem() {
+        if SMAppService.mainApp.status == .enabled {
+            try? SMAppService.mainApp.unregister()
+        } else {
+            do {
+                try SMAppService.mainApp.register()
+            } catch {
+                showError(error)
+            }
+        }
+        refreshUI()
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
