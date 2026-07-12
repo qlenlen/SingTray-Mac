@@ -27,6 +27,30 @@ private final class SingBoxStore {
 
     private var process: Process?
 
+    /// 通过 pgrep 检查 sing-box 是否在运行（不依赖 PID 文件）
+    private var pgrepPID: pid_t? {
+        guard FileManager.default.isExecutableFile(atPath: kernelURL.path) else { return nil }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-x", kernelURL.lastPathComponent]  // 精确匹配可执行文件名
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // pgrep 可能返回多个 PID（不应发生），取第一个
+            let pids = output.split(separator: "\n").compactMap { pid_t($0) }
+            return pids.first
+        } catch {
+            return nil
+        }
+    }
+
     init() {
         let baseURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         appSupportURL = baseURL.appendingPathComponent("SingTray", isDirectory: true)
@@ -42,12 +66,24 @@ private final class SingBoxStore {
 
     var runningPID: pid_t? {
         if let process, process.isRunning { return process.processIdentifier }
+
+        // 主要检测：通过 pgrep 直接检查进程列表（最可靠，不依赖 PID 文件）
+        if let pid = pgrepPID {
+            // 同步更新 PID 文件，确保文件与实际状态一致
+            if !fileManager.fileExists(atPath: pidURL.path) {
+                try? "\(pid)".write(to: pidURL, atomically: true, encoding: .utf8)
+            }
+            return pid
+        }
+
+        // 辅助检测：通过 PID 文件检查（pgrep 可能在某些极端情况下失败）
         guard
             let text = try? String(contentsOf: pidURL, encoding: .utf8),
             let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)),
             pid > 0
         else { return nil }
         if kill(pid, 0) == 0 || errno == EPERM { return pid }
+        // 进程已不存在，清理过期的 PID 文件
         try? fileManager.removeItem(at: pidURL)
         return nil
     }
@@ -83,10 +119,21 @@ private final class SingBoxStore {
             process.waitUntilExit()
             self.process = nil
         }
+
+        // 通过 PID 文件终止进程（以 root 权限）
         if fileManager.fileExists(atPath: pidURL.path) {
-            let command = "if [ -f \(shellQuote(pidURL.path)) ]; then kill $(cat \(shellQuote(pidURL.path))) 2>/dev/null || true; rm -f \(shellQuote(pidURL.path)); fi"
+            let command = "if [ -f \(shellQuote(pidURL.path)) ]; then kill $(cat \(shellQuote(pidURL.path))) 2>/dev/null || true; sleep 0.2; kill -0 $(cat \(shellQuote(pidURL.path)) 2>/dev/null) 2>/dev/null && kill -9 $(cat \(shellQuote(pidURL.path)) 2>/dev/null) 2>/dev/null || true; rm -f \(shellQuote(pidURL.path)); fi"
             try runPrivilegedShell(command)
         }
+
+        // 兜底：如果 PID 文件丢失但进程仍在运行，通过 pgrep 找到并终止
+        if let pid = pgrepPID {
+            let command = "kill \(pid) 2>/dev/null || true; sleep 0.2; kill -0 \(pid) 2>/dev/null && kill -9 \(pid) 2>/dev/null || true"
+            try? runPrivilegedShell(command)
+        }
+
+        // 确保 PID 文件被清理
+        try? fileManager.removeItem(at: pidURL)
     }
 
     func openLog() {
