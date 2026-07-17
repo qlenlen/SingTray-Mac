@@ -1,4 +1,5 @@
 import AppKit
+import CSecurityHelper
 import Darwin
 import Foundation
 import ServiceManagement
@@ -6,12 +7,6 @@ import UniformTypeIdentifiers
 
 private func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-}
-
-private func appleScriptQuote(_ value: String) -> String {
-    "\"" + value
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
 
 // MARK: - Store
@@ -27,6 +22,9 @@ private final class SingBoxStore {
     let logURL: URL
 
     private var process: Process?
+    /// Cached AuthorizationRef — created once, reused for all privileged operations.
+    /// macOS caches the password in this context, so only the first call prompts.
+    nonisolated(unsafe) private var authRef: AuthorizationRef?
 
     /// 通过 pgrep 检查 sing-box 是否在运行（不依赖 PID 文件）
     private var pgrepPID: pid_t? {
@@ -60,6 +58,12 @@ private final class SingBoxStore {
         pidURL = appSupportURL.appendingPathComponent("sing-box.pid")
         logURL = appSupportURL.appendingPathComponent("sing-box.log")
         try? fileManager.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        if let auth = authRef {
+            singtray_auth_free(auth)
+        }
     }
 
     var hasConfig: Bool { fileManager.fileExists(atPath: configURL.path) }
@@ -118,6 +122,13 @@ private final class SingBoxStore {
         }
     }
 
+    func restart() throws {
+        try stop()
+        // Brief pause for ports and TUN to fully release before re-binding
+        Thread.sleep(forTimeInterval: 0.5)
+        try startTunMode()
+    }
+
     func stop() throws {
         if let process, process.isRunning {
             process.terminate()
@@ -125,12 +136,36 @@ private final class SingBoxStore {
             self.process = nil
         }
 
-        // 优先通过 LaunchDaemon 停止（无需密码）
+        // LaunchDaemon 路径：通过 launchd 分两阶段停止进程。
+        // 先 SIGTERM 允许优雅退出，短暂等待后若未退出则 SIGKILL 强制终止。
         if isAutoStartTunEnabled {
+            // Phase 1: SIGTERM for graceful shutdown
             try? stopViaLaunchd()
+            let termDeadline = Date().addingTimeInterval(0.5)
+            while isRunning && Date() < termDeadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            // Phase 2: SIGKILL for immediate forced termination
+            if isRunning {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                proc.arguments = ["kill", "SIGKILL", Self.launchDaemonService]
+                try? proc.run()
+                proc.waitUntilExit()
+                let killDeadline = Date().addingTimeInterval(1)
+                while isRunning && Date() < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
+            if !isRunning {
+                try? fileManager.removeItem(at: pidURL)
+                return
+            }
+            // Daemon failed to stop; fall through to PID/pgrep kill below
         }
 
-        // 通过 PID 文件终止进程（以 root 权限）
+        // 非 LaunchDaemon 路径：进程以 root 权限启动，需要 root 权限停止。
+        // 缓存 AuthorizationRef 确保同一会话最多弹一次密码窗。
         if fileManager.fileExists(atPath: pidURL.path) {
             let command = "if [ -f \(shellQuote(pidURL.path)) ]; then kill $(cat \(shellQuote(pidURL.path))) 2>/dev/null || true; sleep 0.2; kill -0 $(cat \(shellQuote(pidURL.path)) 2>/dev/null) 2>/dev/null && kill -9 $(cat \(shellQuote(pidURL.path)) 2>/dev/null) 2>/dev/null || true; rm -f \(shellQuote(pidURL.path)); fi"
             try runPrivilegedShell(command)
@@ -142,7 +177,6 @@ private final class SingBoxStore {
             try? runPrivilegedShell(command)
         }
 
-        // 确保 PID 文件被清理
         try? fileManager.removeItem(at: pidURL)
     }
 
@@ -151,19 +185,34 @@ private final class SingBoxStore {
         NSWorkspace.shared.open(logURL)
     }
 
+    private func getOrCreateAuth() throws -> AuthorizationRef {
+        if let existing = authRef { return existing }
+        guard let auth = singtray_auth_create() else {
+            let lastError = singtray_auth_last_error()
+            if lastError == errAuthorizationCanceled {
+                throw AppError.privilegedCommandFailed("用户取消了授权。")
+            } else if lastError == errAuthorizationDenied {
+                throw AppError.privilegedCommandFailed("管理员密码错误。")
+            } else {
+                throw AppError.privilegedCommandFailed("无法获取管理员授权（错误码：\(lastError)）。")
+            }
+        }
+        authRef = auth
+        return auth
+    }
+
     private func runPrivilegedShell(_ command: String) throws {
-        let script = "do shell script \(appleScriptQuote(command)) with administrator privileges"
-        let osascript = Process()
-        osascript.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        osascript.arguments = ["-e", script]
-        let errorPipe = Pipe()
-        osascript.standardError = errorPipe
-        try osascript.run()
-        osascript.waitUntilExit()
-        guard osascript.terminationStatus == 0 else {
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let message = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AppError.privilegedCommandFailed(message?.isEmpty == false ? message! : "管理员命令执行失败。")
+        let auth = try getOrCreateAuth()
+        var outputPipe: UnsafeMutablePointer<FILE>?
+        let status = singtray_auth_exec(auth, command, &outputPipe)
+        // Read pipe until EOF to synchronously wait for child process exit.
+        if let pipe = outputPipe {
+            var buf = [CChar](repeating: 0, count: 4096)
+            while fgets(&buf, Int32(buf.count), pipe) != nil {}
+            fclose(pipe)
+        }
+        guard status == errAuthorizationSuccess else {
+            throw AppError.privilegedCommandFailed("管理员授权执行失败，错误码：\(status)。")
         }
     }
 
@@ -171,6 +220,7 @@ private final class SingBoxStore {
 
     private static let launchDaemonLabel = "com.singtray.sing-box"
     private static let launchDaemonPath = "/Library/LaunchDaemons/\(launchDaemonLabel).plist"
+    private static let launchDaemonService = "system/\(launchDaemonLabel)"
 
     var isAutoStartTunEnabled: Bool {
         FileManager.default.fileExists(atPath: Self.launchDaemonPath)
@@ -212,24 +262,25 @@ private final class SingBoxStore {
 
         let plist = launchDaemonPlist()
         let escapedPlist = plist.replacingOccurrences(of: "'", with: "'\\''")
-        let command = "echo '\(escapedPlist)' > \(shellQuote(Self.launchDaemonPath)) && launchctl load \(shellQuote(Self.launchDaemonPath))"
+        let command = "echo '\(escapedPlist)' > \(shellQuote(Self.launchDaemonPath)); /bin/launchctl bootstrap system \(shellQuote(Self.launchDaemonPath)) 2>/dev/null; /bin/launchctl kickstart -k \(shellQuote(Self.launchDaemonService))"
         try runPrivilegedShell(command)
     }
 
     func uninstallLaunchDaemon() {
-        let command = "launchctl unload \(shellQuote(Self.launchDaemonPath)) 2>/dev/null; rm -f \(shellQuote(Self.launchDaemonPath))"
+        let command = "/bin/launchctl bootout \(shellQuote(Self.launchDaemonService)) 2>/dev/null; rm -f \(shellQuote(Self.launchDaemonPath))"
         try? runPrivilegedShell(command)
     }
 
     private func startViaLaunchd() throws {
-        // launchctl start 对 LaunchDaemon 需要 root 权限，通过 osascript 提权
-        try runPrivilegedShell("launchctl start \(shellQuote(Self.launchDaemonLabel))")
+        // Use modern launchctl kickstart with explicit system domain.
+        // -k: kill existing instance before restarting (idempotent start).
+        try runPrivilegedShell("/bin/launchctl kickstart -k \(shellQuote(Self.launchDaemonService))")
     }
 
     private func stopViaLaunchd() throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = ["stop", Self.launchDaemonLabel]
+        proc.arguments = ["kill", "SIGTERM", Self.launchDaemonService]
         try proc.run()
         proc.waitUntilExit()
     }
@@ -264,6 +315,7 @@ private final class SettingsWindowController: NSWindowController {
     var onImportKernel: (() -> Void)?
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
+    var onRestart: (() -> Void)?
     var onOpenLog: (() -> Void)?
     var onOpenWebUI: (() -> Void)?
 
@@ -326,11 +378,14 @@ private final class SettingsWindowController: NSWindowController {
         startButton.keyEquivalent = "\r"
         let stopButton = NSButton(title: "停止", target: self, action: #selector(stopTapped))
         stopButton.bezelStyle = .rounded
+        let restartButton = NSButton(title: "重启", target: self, action: #selector(restartTapped))
+        restartButton.bezelStyle = .rounded
         let webUIButton = NSButton(title: "打开 WebUI", target: self, action: #selector(webUITapped))
         webUIButton.bezelStyle = .rounded
 
         controls.addArrangedSubview(startButton)
         controls.addArrangedSubview(stopButton)
+        controls.addArrangedSubview(restartButton)
         controls.addArrangedSubview(webUIButton)
         stack.addArrangedSubview(controls)
 
@@ -374,6 +429,7 @@ private final class SettingsWindowController: NSWindowController {
 
     @objc private func startTapped() { onStart?() }
     @objc private func stopTapped() { onStop?() }
+    @objc private func restartTapped() { onRestart?() }
     @objc private func webUITapped() { onOpenWebUI?() }
 }
 
@@ -403,6 +459,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusMenuItem = NSMenuItem(title: "状态：已停止", action: nil, keyEquivalent: "")
     private let startMenuItem = NSMenuItem(title: "启动 TUN 模式", action: #selector(startTunMode), keyEquivalent: "s")
     private let stopMenuItem = NSMenuItem(title: "停止", action: #selector(stop), keyEquivalent: "x")
+    private let restartMenuItem = NSMenuItem(title: "重启 TUN 模式", action: #selector(restart), keyEquivalent: "r")
     private let autoStartTunMenuItem = NSMenuItem(title: "开机自动启动 TUN", action: #selector(toggleAutoStartTun), keyEquivalent: "t")
     private let loginItemMenuItem = NSMenuItem(title: "登录时打开 SingTray", action: #selector(toggleLoginItem), keyEquivalent: "")
 
@@ -427,8 +484,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         startMenuItem.target = self
         stopMenuItem.target = self
+        restartMenuItem.target = self
         menu.addItem(startMenuItem)
         menu.addItem(stopMenuItem)
+        menu.addItem(restartMenuItem)
         menu.addItem(.separator())
 
         let importConfigItem = NSMenuItem(title: "导入 JSON 配置...", action: #selector(importConfig), keyEquivalent: "j")
@@ -472,6 +531,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenuItem.title = running ? "状态：运行中" : "状态：已停止"
         startMenuItem.isHidden = running
         stopMenuItem.isHidden = !running
+        restartMenuItem.isHidden = !running
         let symbolName = running ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash"
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SingTray")
         image?.isTemplate = true
@@ -532,6 +592,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func restart() {
+        do {
+            try store.restart()
+            refreshUI()
+            showInfo("TUN 模式已重启。")
+        } catch {
+            showError(error)
+            refreshUI()
+        }
+    }
+
     @objc private func showSettings() {
         if settingsWindowController == nil {
             let controller = SettingsWindowController(store: store)
@@ -539,6 +610,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.onImportKernel = { [weak self] in self?.importKernel() }
             controller.onStart = { [weak self] in self?.startTunMode() }
             controller.onStop = { [weak self] in self?.stop() }
+            controller.onRestart = { [weak self] in self?.restart() }
             controller.onOpenLog = { [weak self] in self?.openLog() }
             controller.onOpenWebUI = { [weak self] in self?.openWebUI() }
             settingsWindowController = controller

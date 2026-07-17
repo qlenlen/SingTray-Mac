@@ -10,6 +10,15 @@ let package = Package(
         .executable(name: "SingTray", targets: ["SingTray"])
     ],
     targets: [
-        .executableTarget(name: "SingTray")
+        .target(
+            name: "CSecurityHelper",
+            linkerSettings: [
+                .linkedFramework("Security")
+            ]
+        ),
+        .executableTarget(
+            name: "SingTray",
+            dependencies: ["CSecurityHelper"]
+        )
     ]
 )
