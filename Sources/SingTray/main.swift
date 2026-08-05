@@ -5,10 +5,6 @@ import Foundation
 import ServiceManagement
 import UniformTypeIdentifiers
 
-private func shellQuote(_ value: String) -> String {
-    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-}
-
 // MARK: - Store
 
 @MainActor
@@ -20,11 +16,22 @@ private final class SingBoxStore {
     let kernelURL: URL
     let pidURL: URL
     let logURL: URL
+    let runHelperURL: URL
+    let stopHelperURL: URL
 
     private var process: Process?
-    /// Cached AuthorizationRef — created once, reused for all privileged operations.
-    /// macOS caches the password in this context, so only the first call prompts.
+    /// Cached AuthorizationRef — created once, reused only for the one-time
+    /// sudoers installation. Runtime privileged ops use `sudo -n` instead,
+    /// so the password prompt should never appear after first setup.
     nonisolated(unsafe) private var authRef: AuthorizationRef?
+
+    // MARK: Privilege constants
+
+    static let sudoersFileName = "zz-singtray"
+    static let sudoersPath = "/etc/sudoers.d/\(sudoersFileName)"
+    static let launchDaemonLabel = "com.singtray.sing-box"
+    static let launchDaemonPath = "/Library/LaunchDaemons/\(launchDaemonLabel).plist"
+    static let launchDaemonService = "system/\(launchDaemonLabel)"
 
     /// 通过 pgrep 检查 sing-box 是否在运行（不依赖 PID 文件）
     private var pgrepPID: pid_t? {
@@ -57,7 +64,10 @@ private final class SingBoxStore {
         kernelURL = appSupportURL.appendingPathComponent("sing-box")
         pidURL = appSupportURL.appendingPathComponent("sing-box.pid")
         logURL = appSupportURL.appendingPathComponent("sing-box.log")
+        runHelperURL = appSupportURL.appendingPathComponent("singtray-run")
+        stopHelperURL = appSupportURL.appendingPathComponent("singtray-stop")
         try? fileManager.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
+        installHelperScripts()
     }
 
     deinit {
@@ -117,8 +127,7 @@ private final class SingBoxStore {
         if isAutoStartTunEnabled {
             try startViaLaunchd()
         } else {
-            let command = "cd \(shellQuote(appSupportURL.path)); trap '' HUP; \(shellQuote(kernelURL.path)) run -c \(shellQuote(configURL.path)) >> \(shellQuote(logURL.path)) 2>&1 < /dev/null & pid=$!; echo $pid > \(shellQuote(pidURL.path)); sleep 0.3; kill -0 $pid"
-            try runPrivilegedShell(command)
+            try runAsRoot([runHelperURL.path])
         }
     }
 
@@ -140,18 +149,14 @@ private final class SingBoxStore {
         // 先 SIGTERM 允许优雅退出，短暂等待后若未退出则 SIGKILL 强制终止。
         if isAutoStartTunEnabled {
             // Phase 1: SIGTERM for graceful shutdown
-            try? stopViaLaunchd()
+            try? stopViaLaunchd(signal: "SIGTERM")
             let termDeadline = Date().addingTimeInterval(0.5)
             while isRunning && Date() < termDeadline {
                 Thread.sleep(forTimeInterval: 0.1)
             }
             // Phase 2: SIGKILL for immediate forced termination
             if isRunning {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                proc.arguments = ["kill", "SIGKILL", Self.launchDaemonService]
-                try? proc.run()
-                proc.waitUntilExit()
+                try? stopViaLaunchd(signal: "SIGKILL")
                 let killDeadline = Date().addingTimeInterval(1)
                 while isRunning && Date() < killDeadline {
                     Thread.sleep(forTimeInterval: 0.1)
@@ -165,19 +170,10 @@ private final class SingBoxStore {
         }
 
         // 非 LaunchDaemon 路径：进程以 root 权限启动，需要 root 权限停止。
-        // 缓存 AuthorizationRef 确保同一会话最多弹一次密码窗。
-        if fileManager.fileExists(atPath: pidURL.path) {
-            let command = "if [ -f \(shellQuote(pidURL.path)) ]; then kill $(cat \(shellQuote(pidURL.path))) 2>/dev/null || true; sleep 0.2; kill -0 $(cat \(shellQuote(pidURL.path)) 2>/dev/null) 2>/dev/null && kill -9 $(cat \(shellQuote(pidURL.path)) 2>/dev/null) 2>/dev/null || true; rm -f \(shellQuote(pidURL.path)); fi"
-            try runPrivilegedShell(command)
+        // 通过 sudoers 免密白名单内的 singtray-stop 脚本完成，不再弹密码框。
+        if fileManager.fileExists(atPath: pidURL.path) || pgrepPID != nil {
+            try runAsRoot([stopHelperURL.path])
         }
-
-        // 兜底：如果 PID 文件丢失但进程仍在运行，通过 pgrep 找到并终止
-        if let pid = pgrepPID {
-            let command = "kill \(pid) 2>/dev/null || true; sleep 0.2; kill -0 \(pid) 2>/dev/null && kill -9 \(pid) 2>/dev/null || true"
-            try? runPrivilegedShell(command)
-        }
-
-        try? fileManager.removeItem(at: pidURL)
     }
 
     func openLog() {
@@ -201,26 +197,162 @@ private final class SingBoxStore {
         return auth
     }
 
-    private func runPrivilegedShell(_ command: String) throws {
+    private var sudoersInstalled: Bool {
+        FileManager.default.isReadableFile(atPath: Self.sudoersPath)
+    }
+
+    /// 是否已启用免密（sudoers 白名单存在）。
+    var passwordlessEnabled: Bool { sudoersInstalled }
+
+    /// 以 root 执行一组参数（无 stdin）。见 `runAsRoot(_:args:)`。
+    private func runAsRoot(_ args: [String]) throws {
+        try runAsRoot(nil, args)
+    }
+
+    /// 以 root 执行一组参数，可附带 stdin 输入（用于 `sudo tee` 写文件）。
+    /// 通过 `sudo -n` 免密运行；若白名单尚未安装，先触发一次性授权安装再重试。
+    private func runAsRoot(_ input: Data?, _ args: [String]) throws {
+        if !sudoersInstalled {
+            try ensureSudoers()
+        }
+        if try runSudo(input, args) == 0 { return }
+        // 白名单可能被删/有误 → 重新安装后重试一次
+        try ensureSudoers()
+        guard try runSudo(input, args) == 0 else {
+            throw AppError.privilegedCommandFailed("提权执行失败（sudo 退出码非 0）。")
+        }
+    }
+
+    private func runSudo(_ input: Data?, _ args: [String]) throws -> Int32 {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        proc.arguments = ["-n", "--"] + args
+        let out = Pipe()
+        let err = Pipe()
+        proc.standardOutput = out
+        proc.standardError = err
+        if let input {
+            let inPipe = Pipe()
+            proc.standardInput = inPipe
+            try proc.run()
+            inPipe.fileHandleForWriting.write(input)
+            try? inPipe.fileHandleForWriting.close()
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+            try proc.run()
+        }
+        proc.waitUntilExit()
+        // 读取（避免管道写满阻塞）
+        _ = out.fileHandleForReading.readDataToEndOfFile()
+        _ = err.fileHandleForReading.readDataToEndOfFile()
+        return proc.terminationStatus
+    }
+
+    // MARK: - 免密白名单（sudoers）
+
+    private func singleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func sudoersCmnd(_ path: String) -> String {
+        // sudoers 命令路径中的空格需转义
+        path.replacingOccurrences(of: " ", with: "\\ ")
+    }
+
+    private func sudoersContent() -> String {
+        let user = singleQuote(NSUserName())
+        let lines = [
+            "# 由 SingTray 生成：为 sing-box 启停提供 NOPASSWD 免密规则。",
+            "\(user) ALL=(root) NOPASSWD: /bin/launchctl bootstrap system \(Self.launchDaemonPath)",
+            "\(user) ALL=(root) NOPASSWD: /bin/launchctl bootout system/\(Self.launchDaemonLabel)",
+            "\(user) ALL=(root) NOPASSWD: /bin/launchctl kickstart -k system/\(Self.launchDaemonLabel)",
+            "\(user) ALL=(root) NOPASSWD: /bin/launchctl kill * system/\(Self.launchDaemonLabel)",
+            "\(user) ALL=(root) NOPASSWD: /bin/rm \(Self.launchDaemonPath)",
+            "\(user) ALL=(root) NOPASSWD: /usr/bin/tee \(Self.launchDaemonPath)",
+            "\(user) ALL=(root) NOPASSWD: \(sudoersCmnd(runHelperURL.path)), \(sudoersCmnd(stopHelperURL.path))",
+        ]
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 写入 0755（owner 可写、非全局可写）的辅助脚本到 appSupport（属当前用户）。
+    /// 供 sudo 以 root 执行。脚本路径在 sudoers 中固定为 NOPASSWD 白名单条目；
+    /// 由于当前用户本就持有管理员权限，owner 可写不会额外放大提权面。
+    private func installHelperScripts() {
+        let runContent = """
+        #!/bin/sh
+        cd \(singleQuote(appSupportURL.path)) || exit 1
+        trap '' HUP
+        \(singleQuote(kernelURL.path)) run -c \(singleQuote(configURL.path)) >> \(singleQuote(logURL.path)) 2>&1 < /dev/null &
+        pid=$!
+        echo $pid > \(singleQuote(pidURL.path))
+        sleep 0.3
+        kill -0 $pid
+        """
+        let stopContent = """
+        #!/bin/sh
+        if [ -f \(singleQuote(pidURL.path)) ]; then
+            kill $(cat \(singleQuote(pidURL.path))) 2>/dev/null || true
+            sleep 0.2
+            kill -0 $(cat \(singleQuote(pidURL.path)) 2>/dev/null) 2>/dev/null && kill -9 $(cat \(singleQuote(pidURL.path)) 2>/dev/null) 2>/dev/null || true
+            rm -f \(singleQuote(pidURL.path))
+        fi
+        # 兜底：清扫残留进程
+        pids=$(/usr/bin/pgrep -x \(singleQuote(kernelURL.lastPathComponent)) 2>/dev/null)
+        [ -n "$pids" ] && kill $pids 2>/dev/null || true
+        sleep 0.2
+        /usr/bin/pkill -9 -x \(singleQuote(kernelURL.lastPathComponent)) 2>/dev/null || true
+        """
+        try? runContent.write(to: runHelperURL, atomically: true, encoding: .utf8)
+        try? stopContent.write(to: stopHelperURL, atomically: true, encoding: .utf8)
+        try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runHelperURL.path)
+        try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stopHelperURL.path)
+    }
+
+    /// 首次使用：通过一次性授权把 sudoers 白名单写入 /etc/sudoers.d/zz-singtray。
+    /// 先写入临时文件并用 visudo 校验，校验通过再原子安装到目标，确保配置合法。
+    func ensureSudoers() throws {
+        if sudoersInstalled { return }
         let auth = try getOrCreateAuth()
+        let lines = sudoersContent()
+            .split(separator: "\n")
+            .map { singleQuote(String($0)) }
+            .joined(separator: " ")
+        let command = """
+        umask 077; tmp=$(/usr/bin/mktemp /tmp/singtray-sudoers.XXXXXX) || exit 1; \
+        printf '%s\n' \(lines) > "$tmp" || { rm -f "$tmp"; exit 1; }; \
+        /bin/visudo -cf "$tmp" || { rm -f "$tmp"; exit 1; }; \
+        /bin/install -o root -g wheel -m 0440 "$tmp" \(Self.sudoersPath) || { rm -f "$tmp"; exit 1; }; \
+        rm -f "$tmp"
+        """
         var outputPipe: UnsafeMutablePointer<FILE>?
         let status = singtray_auth_exec(auth, command, &outputPipe)
-        // Read pipe until EOF to synchronously wait for child process exit.
         if let pipe = outputPipe {
             var buf = [CChar](repeating: 0, count: 4096)
             while fgets(&buf, Int32(buf.count), pipe) != nil {}
             fclose(pipe)
         }
         guard status == errAuthorizationSuccess else {
-            throw AppError.privilegedCommandFailed("管理员授权执行失败，错误码：\(status)。")
+            throw AppError.privilegedCommandFailed("安装免密配置失败（错误码 \(status)）。")
         }
     }
 
-    // MARK: - LaunchDaemon
+    /// 撤销免密：删除 sudoers 白名单与两个辅助脚本，恢复需密码提权。通过一次性授权执行。
+    func revokePasswordless() {
+        guard let auth = try? getOrCreateAuth() else { return }
+        let runPath = sudoersCmnd(runHelperURL.path)
+        let stopPath = sudoersCmnd(stopHelperURL.path)
+        let command = "/bin/rm -f \(Self.sudoersPath) \(runPath) \(stopPath)"
+        var outputPipe: UnsafeMutablePointer<FILE>?
+        let status = singtray_auth_exec(auth, command, &outputPipe)
+        if let pipe = outputPipe {
+            var buf = [CChar](repeating: 0, count: 4096)
+            while fgets(&buf, Int32(buf.count), pipe) != nil {}
+            fclose(pipe)
+        }
+        _ = status
+    }
 
-    private static let launchDaemonLabel = "com.singtray.sing-box"
-    private static let launchDaemonPath = "/Library/LaunchDaemons/\(launchDaemonLabel).plist"
-    private static let launchDaemonService = "system/\(launchDaemonLabel)"
+    // MARK: - LaunchDaemon
 
     var isAutoStartTunEnabled: Bool {
         FileManager.default.fileExists(atPath: Self.launchDaemonPath)
@@ -261,28 +393,25 @@ private final class SingBoxStore {
         guard hasKernel else { throw AppError.missingKernel }
 
         let plist = launchDaemonPlist()
-        let escapedPlist = plist.replacingOccurrences(of: "'", with: "'\\''")
-        let command = "echo '\(escapedPlist)' > \(shellQuote(Self.launchDaemonPath)); /bin/launchctl bootstrap system \(shellQuote(Self.launchDaemonPath)) 2>/dev/null; /bin/launchctl kickstart -k \(shellQuote(Self.launchDaemonService))"
-        try runPrivilegedShell(command)
+        try runAsRoot(plist.data(using: .utf8), ["/usr/bin/tee", Self.launchDaemonPath])
+        // bootstrap 幂等：已加载时报错可忽略，随后用 kickstart 强制拉起即可
+        try? runAsRoot(["/bin/launchctl", "bootstrap", "system", Self.launchDaemonPath])
+        try runAsRoot(["/bin/launchctl", "kickstart", "-k", Self.launchDaemonService])
     }
 
     func uninstallLaunchDaemon() {
-        let command = "/bin/launchctl bootout \(shellQuote(Self.launchDaemonService)) 2>/dev/null; rm -f \(shellQuote(Self.launchDaemonPath))"
-        try? runPrivilegedShell(command)
+        try? runAsRoot(["/bin/launchctl", "bootout", Self.launchDaemonService])
+        try? runAsRoot(["/bin/rm", "-f", Self.launchDaemonPath])
     }
 
     private func startViaLaunchd() throws {
         // Use modern launchctl kickstart with explicit system domain.
         // -k: kill existing instance before restarting (idempotent start).
-        try runPrivilegedShell("/bin/launchctl kickstart -k \(shellQuote(Self.launchDaemonService))")
+        try runAsRoot(["/bin/launchctl", "kickstart", "-k", Self.launchDaemonService])
     }
 
-    private func stopViaLaunchd() throws {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = ["kill", "SIGTERM", Self.launchDaemonService]
-        try proc.run()
-        proc.waitUntilExit()
+    private func stopViaLaunchd(signal: String) throws {
+        try runAsRoot(["/bin/launchctl", "kill", signal, Self.launchDaemonService])
     }
 }
 
@@ -462,6 +591,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let restartMenuItem = NSMenuItem(title: "重启 TUN 模式", action: #selector(restart), keyEquivalent: "r")
     private let autoStartTunMenuItem = NSMenuItem(title: "开机自动启动 TUN", action: #selector(toggleAutoStartTun), keyEquivalent: "t")
     private let loginItemMenuItem = NSMenuItem(title: "登录时打开 SingTray", action: #selector(toggleLoginItem), keyEquivalent: "")
+    private let revokePasswordlessItem = NSMenuItem(title: "撤销免密权限", action: #selector(togglePasswordless), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -517,6 +647,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         loginItemMenuItem.target = self
         menu.addItem(loginItemMenuItem)
+
+        revokePasswordlessItem.target = self
+        menu.addItem(revokePasswordlessItem)
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
@@ -538,6 +671,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = image
         autoStartTunMenuItem.state = store.isAutoStartTunEnabled ? .on : .off
         loginItemMenuItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        revokePasswordlessItem.isEnabled = store.passwordlessEnabled
         settingsWindowController?.refresh()
     }
 
@@ -649,6 +783,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             do {
                 try SMAppService.mainApp.register()
+            } catch {
+                showError(error)
+            }
+        }
+        refreshUI()
+    }
+
+    @objc private func togglePasswordless() {
+        if store.passwordlessEnabled {
+            store.revokePasswordless()
+            showInfo("已撤销免密权限。\n此后启动/停止将重新要求管理员密码。")
+        } else {
+            // 首次启用：触发一次性授权安装白名单
+            do {
+                try store.ensureSudoers()
+                showInfo("已启用免密权限。")
             } catch {
                 showError(error)
             }
