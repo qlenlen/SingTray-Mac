@@ -7,7 +7,8 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "SingTray", targets: ["SingTray"])
+        .executable(name: "SingTray", targets: ["SingTray"]),
+        .executable(name: "SingTrayHelper", targets: ["SingTrayHelper"])
     ],
     targets: [
         .target(
@@ -17,8 +18,17 @@ let package = Package(
             ]
         ),
         .executableTarget(
+            name: "SingTrayHelper",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .executableTarget(
             name: "SingTray",
-            dependencies: ["CSecurityHelper"]
+            dependencies: ["CSecurityHelper"],
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
         )
     ]
 )

@@ -3,6 +3,7 @@ CONFIGURATION ?= release
 BUILD_DIR := .build/$(CONFIGURATION)
 APP_DIR := $(BUILD_DIR)/$(APP_NAME).app
 EXECUTABLE := $(BUILD_DIR)/$(APP_NAME)
+HELPER := $(BUILD_DIR)/SingTrayHelper
 ICONSET_DIR := Resources/$(APP_NAME).iconset
 ICON_FILE := Resources/$(APP_NAME).icns
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -17,7 +18,7 @@ DMG_PATH := $(DIST_DIR)/$(APP_NAME)-$(VERSION)-macos-$(ARCH).dmg
 build:
 	swift build -c $(CONFIGURATION)
 
-run:
+run: build
 	swift run $(APP_NAME)
 
 icon:
@@ -27,7 +28,9 @@ bundle: build icon
 	rm -rf "$(APP_DIR)"
 	mkdir -p "$(APP_DIR)/Contents/MacOS"
 	mkdir -p "$(APP_DIR)/Contents/Resources"
+	mkdir -p "$(APP_DIR)/Contents/Helpers"
 	cp "$(EXECUTABLE)" "$(APP_DIR)/Contents/MacOS/$(APP_NAME)"
+	cp "$(HELPER)" "$(APP_DIR)/Contents/Helpers/SingTrayHelper"
 	cp "Resources/Info.plist" "$(APP_DIR)/Contents/Info.plist"
 	cp "$(ICON_FILE)" "$(APP_DIR)/Contents/Resources/$(APP_NAME).icns"
 	@echo "$(APP_DIR)"

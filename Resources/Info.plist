@@ -22,6 +22,8 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>SingTray 需要向系统发送管理请求以启用或撤销免密权限（仅在你主动操作时）。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
