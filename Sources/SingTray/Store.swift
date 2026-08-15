@@ -221,8 +221,10 @@ final class SingBoxStore {
 
     // MARK: - WebUI
 
-    /// 从配置解析 WebUI 地址（clash_api.external_controller），默认 127.0.0.1:9090。
+    /// 从配置解析 WebUI 端口（clash_api.external_controller），host 固定为 127.0.0.1，默认 9090。
     func webUIURL() -> URL {
+        let defaultURL = URL(string: "http://127.0.0.1:9090")!
+
         guard
             let data = try? Data(contentsOf: configURL),
             let obj = try? JSONSerialization.jsonObject(with: data),
@@ -232,12 +234,22 @@ final class SingBoxStore {
             let controller = clash["external_controller"] as? String,
             !controller.isEmpty
         else {
-            return URL(string: "http://127.0.0.1:9090")!
+            return defaultURL
         }
-        if controller.contains("://") {
-            return URL(string: controller) ?? URL(string: "http://127.0.0.1:9090")!
+
+        let candidate = controller.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port: Int
+
+        if let url = URL(string: candidate), let parsedPort = url.port {
+            port = parsedPort
+        } else if let colonIndex = candidate.lastIndex(of: ":") {
+            let tail = String(candidate[candidate.index(after: colonIndex)...])
+            port = Int(tail) ?? 9090
+        } else {
+            port = Int(candidate) ?? 9090
         }
-        return URL(string: "http://\(controller)") ?? URL(string: "http://127.0.0.1:9090")!
+
+        return URL(string: "http://127.0.0.1:\(port)") ?? defaultURL
     }
 
     // MARK: - pgrep 兜底
